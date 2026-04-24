@@ -1,0 +1,383 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Secrets Management & Security Automation
+  DVA-C02 Portfolio Project 04 — Secrets Manager, KMS, CloudTrail, IAM
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+  AlertEmail:
+    Type: String
+    Description: Email address for security alerts
+
+  DBHost:
+    Type: String
+    Default: localhost
+    Description: RDS endpoint for secret rotation testing
+
+  SecretRotationDays:
+    Type: Number
+    Default: 30
+    Description: Number of days between automatic secret rotations
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Tracing: Active
+    Timeout: 30
+    MemorySize: 128
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+
+Resources:
+
+  # ──────────────────────────────────────────────
+  # KMS — Customer Managed Key for Secrets
+  # ──────────────────────────────────────────────
+  SecretsKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub CMK for Secrets Manager encryption — ${Environment}
+      EnableKeyRotation: true
+      KeyRotationIntervalInDays: 365
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      MultiRegion: false
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootFullControl
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+          - Sid: AllowSecretsManagerService
+            Effect: Allow
+            Principal:
+              Service: secretsmanager.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource: '*'
+          - Sid: AllowCloudTrailAudit
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action:
+              - kms:GenerateDataKey
+              - kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringLike:
+                kms:EncryptionContext:aws:cloudtrail:arn: !Sub arn:aws:cloudtrail:*:${AWS::AccountId}:trail/*
+          - Sid: DenyKeyDeletion
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - kms:ScheduleKeyDeletion
+              - kms:DeleteImportedKeyMaterial
+            Resource: '*'
+            Condition:
+              StringNotEquals:
+                aws:PrincipalArn: !Sub arn:aws:iam::${AWS::AccountId}:root
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: dva-secrets-mgmt
+
+  SecretsKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/secrets-cmk-${Environment}
+      TargetKeyId: !Ref SecretsKMSKey
+
+  # ──────────────────────────────────────────────
+  # Secrets Manager — Application Secrets
+  # ──────────────────────────────────────────────
+  DatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${Environment}/db/password
+      Description: !Sub RDS database credentials for ${Environment}
+      KmsKeyId: !Ref SecretsKMSKey
+      GenerateSecretString:
+        SecretStringTemplate: !Sub |
+          {
+            "username": "appuser",
+            "host": "${DBHost}",
+            "port": "5432",
+            "dbname": "appdb",
+            "engine": "postgres"
+          }
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\\'
+        RequireEachIncludedType: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: RotationEnabled
+          Value: 'true'
+
+  ApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${Environment}/api/third-party-key
+      Description: !Sub Third-party API key for ${Environment}
+      KmsKeyId: !Ref SecretsKMSKey
+      SecretString: '{"api_key": "REPLACE_WITH_REAL_KEY", "api_url": "https://api.example.com"}'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  JWTSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${Environment}/auth/jwt-secret
+      Description: !Sub JWT signing secret for ${Environment}
+      KmsKeyId: !Ref SecretsKMSKey
+      GenerateSecretString:
+        GenerateStringKey: jwt_secret
+        SecretStringTemplate: '{"algorithm": "HS256", "expires_in": "1h"}'
+        PasswordLength: 64
+        ExcludeCharacters: '"@/\\'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ──────────────────────────────────────────────
+  # Lambda — Secrets Rotation Function
+  # ──────────────────────────────────────────────
+  SecretsRotationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub secrets-rotation-${Environment}
+      CodeUri: src/rotation/
+      Handler: handler.lambda_handler
+      Description: 4-step rotation Lambda for Secrets Manager
+      Timeout: 60
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: AllowSecretsManagerAccess
+              Effect: Allow
+              Action:
+                - secretsmanager:DescribeSecret
+                - secretsmanager:GetSecretValue
+                - secretsmanager:PutSecretValue
+                - secretsmanager:UpdateSecretVersionStage
+              Resource: !Ref DatabaseSecret
+            - Sid: AllowKMSDecrypt
+              Effect: Allow
+              Action:
+                - kms:Decrypt
+                - kms:GenerateDataKey
+              Resource: !GetAtt SecretsKMSKey.Arn
+
+  SecretsRotationFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt SecretsRotationFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: secretsmanager.amazonaws.com
+
+  # ──────────────────────────────────────────────
+  # Rotation Schedule on DatabaseSecret
+  # ──────────────────────────────────────────────
+  DatabaseSecretRotationSchedule:
+    Type: AWS::SecretsManager::RotationSchedule
+    DependsOn: SecretsRotationFunctionPermission
+    Properties:
+      SecretId: !Ref DatabaseSecret
+      RotationLambdaARN: !GetAtt SecretsRotationFunction.Arn
+      RotationRules:
+        AutomaticallyAfterDays: !Ref SecretRotationDays
+        Duration: 2h
+
+  # ──────────────────────────────────────────────
+  # S3 — CloudTrail Audit Logs Bucket (SSE-KMS)
+  # ──────────────────────────────────────────────
+  AuditLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub security-audit-logs-${AWS::AccountId}-${Environment}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref SecretsKMSKey
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionAuditLogs
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+            ExpirationInDays: 2555  # 7 years for compliance
+      ObjectLockEnabled: false
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataClassification
+          Value: SecurityAudit
+
+  AuditLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyNonSSLRequests
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt AuditLogsBucket.Arn
+              - !Sub ${AuditLogsBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: DenyUploadWithoutSSEKMS
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub ${AuditLogsBucket.Arn}/*
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: aws:kms
+          - Sid: AllowCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${AuditLogsBucket.Arn}/cloudtrail/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: AllowCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditLogsBucket.Arn
+
+  # ──────────────────────────────────────────────
+  # CloudTrail — Audit all Secrets Manager API calls
+  # ──────────────────────────────────────────────
+  SecurityAuditTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditLogsBucketPolicy
+    Properties:
+      TrailName: !Sub security-audit-trail-${Environment}
+      S3BucketName: !Ref AuditLogsBucket
+      S3KeyPrefix: cloudtrail
+      IsLogging: true
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      KMSKeyId: !GetAtt SecretsKMSKey.Arn
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::SecretsManager::Secret
+              Values:
+                - !Ref DatabaseSecret
+                - !Ref ApiKeySecret
+                - !Ref JWTSecret
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ──────────────────────────────────────────────
+  # SNS — Security Alerts
+  # ──────────────────────────────────────────────
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub security-alerts-${Environment}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # ──────────────────────────────────────────────
+  # CloudWatch Alarms — Security Events
+  # ──────────────────────────────────────────────
+  UnauthorizedSecretsAccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub unauthorized-secrets-access-${Environment}
+      AlarmDescription: Alert if secrets accessed by unauthorized caller
+      MetricName: UnauthorizedAttemptCount
+      Namespace: CloudTrailMetrics
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref SecurityAlertsTopic
+      TreatMissingData: notBreaching
+
+  RotationFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub secrets-rotation-failure-${Environment}
+      AlarmDescription: Alert if secret rotation Lambda fails
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SecretsRotationFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref SecurityAlertsTopic
+      TreatMissingData: notBreaching
+
+Outputs:
+  DatabaseSecretArn:
+    Value: !Ref DatabaseSecret
+    Description: ARN of the database secret
+
+  KMSKeyArn:
+    Value: !GetAtt SecretsKMSKey.Arn
+    Description: ARN of the KMS CMK
+
+  KMSKeyAlias:
+    Value: !Ref SecretsKMSKeyAlias
+    Description: KMS key alias
+
+  AuditBucketName:
+    Value: !Ref AuditLogsBucket
+    Description: S3 bucket for CloudTrail audit logs
+
+  RotationFunctionArn:
+    Value: !GetAtt SecretsRotationFunction.Arn
+    Description: ARN of the rotation Lambda function
+
+  SecurityAlertsTopicArn:
+    Value: !Ref SecurityAlertsTopic
+    Description: SNS topic for security alerts
